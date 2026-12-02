@@ -1,0 +1,266 @@
+//logica del planificador: formulario, itinerario, estado de la red y chat
+
+let network = null; //estaciones y lineas de /api/stations/
+let map = null;
+
+document.addEventListener("DOMContentLoaded", start);
+
+async function start() {
+  const response = await apiStations();
+  if (response.status !== 200) {
+    showMessage($("result"), "No se han podido cargar las estaciones. " + errorMessage(response), "error");
+    return;
+  }
+  network = response.data;
+  map = new MetroMap($("map-svg"), network);
+  drawLegend();
+
+  fillStationSelect($("origin"), network.stations, "talleres");
+  fillStationSelect($("destination"), network.stations, "exposicion");
+
+  $("route-form").addEventListener("submit", onCalculate);
+  $("swap").addEventListener("click", onSwap);
+  $("chat-form").addEventListener("submit", onChat);
+
+  // actualizamos el estado de la red cada minuto
+  loadContext();
+  setInterval(loadContext, 60000);
+}
+
+function stationName(id) {
+  const station = network.stations.find((s) => s.id === id);
+  return station ? station.name : id;
+}
+
+function lineById(id) {
+  return network.lines.find((l) => l.id === id);
+}
+
+function showMessage(container, text, className) {
+  container.textContent = "";
+  container.appendChild(makeElement("p", className || "empty", text));
+}
+
+function lineBadge(line) {
+  const badge = makeElement("span", "line-badge", line.name);
+  badge.style.background = line.color;
+  return badge;
+}
+
+function drawLegend() {
+  const legend = $("map-legend");
+  for (const line of network.lines) {
+    legend.appendChild(lineBadge(line));
+  }
+  legend.appendChild(makeElement("span", "legend-transfer", "◯ Transbordo"));
+}
+
+//estado de la red
+
+async function loadContext() {
+  const response = await apiContext();
+  if (response.status !== 200) {
+    $("status-time").textContent = "sin conexión";
+    return;
+  }
+  const ctx = response.data;
+
+  //ctx.when ya viene en hora de monterrey
+  $("status-time").textContent = ctx.when.substring(11, 16);
+  $("status-service").textContent = ctx.service_open ? "Abierto" : "Cerrado";
+
+  if (ctx.weather) {
+    const rain = ctx.weather.is_raining ? "lluvia" : "sin lluvia";
+    $("status-weather").textContent = Math.round(ctx.weather.temperature_c) + " °C, " + rain;
+  } else {
+    $("status-weather").textContent = "no disponible";
+  }
+
+  const hasIncidents = ctx.incidents.length > 0;
+  $("status-incidents").textContent = hasIncidents
+    ? ctx.incidents.map((i) => i.description).join(" - ")
+    : "ninguna";
+  $("status").classList.toggle("has-incidents", hasIncidents);
+}
+
+// formulario
+
+function onSwap() {
+  const origin = $("origin").value;
+  $("origin").value = $("destination").value;
+  $("destination").value = origin;
+}
+
+async function onCalculate(event) {
+  event.preventDefault();
+  const formError = $("form-error");
+  formError.hidden = true;
+
+  const origin = $("origin").value;
+  const destination = $("destination").value;
+  if (origin === destination) {
+    formError.textContent = "El origen y el destino son la misma estación.";
+    formError.hidden = false;
+    return;
+  }
+
+  const button = $("calculate");
+  button.disabled = true;
+  button.textContent = "Calculando...";
+  showMessage($("result"), "Calculando la ruta...");
+
+  const response = await apiRoute({
+    origin: origin,
+    destination: destination,
+    profile: $("profile").value,
+    when: $("when").value || null,
+  });
+
+  button.disabled = false;
+  button.textContent = "Calcular ruta";
+  showRouteResponse(response, $("when").value);
+}
+
+function showRouteResponse(response, whenText) {
+  if (response.status !== 200) {
+    map.clearRoute();
+    showMessage($("result"), errorMessage(response), "error");
+    return;
+  }
+  const result = response.data;
+  if (!result.found) {
+    map.clearRoute();
+    showMessage(
+      $("result"),
+      "No hay ninguna ruta disponible ahora mismo. Puede que el metro esté cerrado o que alguna estación del trayecto esté fuera de servicio.",
+      "warning"
+    );
+    return;
+  }
+  map.showRoute(result.steps);
+  renderItinerary(result, whenText);
+}
+
+// itinerario
+//agrupamos los pasos en tramos en tren y transbordos
+function buildLegs(steps) {
+  const legs = [];
+  let start = 0;
+  for (let i = 1; i < steps.length; i++) {
+    if (steps[i].line_id !== steps[i - 1].line_id) {
+      if (i - 1 > start) legs.push(rideLeg(steps[start], steps[i - 1]));
+      legs.push({ type: "transfer", station: steps[i].station_id, to: lineById(steps[i].line_id) });
+      start = i;
+    }
+  }
+  if (steps.length - 1 > start) legs.push(rideLeg(steps[start], steps[steps.length - 1]));
+  return legs;
+}
+
+//tramo en tren mirando hacia que terminal vamos
+function rideLeg(first, last) {
+  const line = lineById(first.line_id);
+  const ids = line.station_ids;
+  const from = ids.indexOf(first.station_id);
+  const to = ids.indexOf(last.station_id);
+  return {
+    type: "ride",
+    line: line,
+    from: first.station_id,
+    to: last.station_id,
+    stops: Math.abs(to - from),
+    direction: to > from ? ids[ids.length - 1] : ids[0],
+  };
+}
+
+//calculamos la hora de llegada sumando el tiempo total
+function arrivalTime(totalMinutes, whenText) {
+  if (whenText) {
+    // whenText viene como "2026-11-16T08:15"
+    const hours = Number(whenText.substring(11, 13));
+    const minutes = Number(whenText.substring(14, 16));
+    const total = Math.round(hours * 60 + minutes + totalMinutes) % (24 * 60);
+    return String(Math.floor(total / 60)).padStart(2, "0") + ":" + String(total % 60).padStart(2, "0");
+  }
+  const arrival = new Date(Date.now() + totalMinutes * 60000);
+  return arrival.toLocaleTimeString("es-MX", {
+    hour: "2-digit", minute: "2-digit", hour12: false, timeZone: "America/Monterrey",
+  });
+}
+
+function plural(n, one, many) {
+  return n === 1 ? "1 " + one : n + " " + many;
+}
+
+function renderItinerary(result, whenText) {
+  const container = $("result");
+  container.textContent = "";
+
+  const summary = makeElement("div", "summary");
+  const time = makeElement("p", "summary-time");
+  time.append(makeElement("span", "big", String(Math.round(result.total_minutes))), " min");
+  summary.appendChild(time);
+
+  const transfers = result.transfers === 0 ? "Sin transbordos" : plural(result.transfers, "transbordo", "transbordos");
+  summary.appendChild(makeElement("p", "summary-details",
+    transfers + " - Llegada hacia las " + arrivalTime(result.total_minutes, whenText)));
+  container.appendChild(summary);
+
+  const list = makeElement("ol", "itinerary");
+  for (const leg of buildLegs(result.steps)) {
+    const item = makeElement("li", "leg leg-" + leg.type);
+    if (leg.type === "ride") {
+      item.style.borderColor = leg.line.color;
+      item.appendChild(lineBadge(leg.line));
+      item.appendChild(makeElement("span", "leg-direction", " dirección " + stationName(leg.direction)));
+      item.appendChild(makeElement("p", "leg-text",
+        "De " + stationName(leg.from) + " a " + stationName(leg.to) + " - " + plural(leg.stops, "parada", "paradas")));
+    } else {
+      item.appendChild(makeElement("p", "leg-text",
+        "Transbordo en " + stationName(leg.station) + " a la " + leg.to.name));
+    }
+    list.appendChild(item);
+  }
+  container.appendChild(list);
+}
+
+//chat con el asistente
+
+function addChatMessage(text, who) {
+  const messages = $("chat-messages");
+  messages.appendChild(makeElement("p", "chat-message " + who, text));
+  messages.scrollTop = messages.scrollHeight;
+}
+
+async function onChat(event) {
+  event.preventDefault();
+  const input = $("chat-text");
+  const text = input.value.trim();
+  if (!text) return;
+
+  addChatMessage(text, "user");
+  input.value = "";
+  const button = $("chat-send");
+  button.disabled = true;
+  button.textContent = "...";
+
+  const response = await apiAssistant(text);
+
+  button.disabled = false;
+  button.textContent = "Enviar";
+
+  if (response.status !== 200) {
+    addChatMessage(errorMessage(response), "bot error");
+    return;
+  }
+  const data = response.data;
+  addChatMessage(data.explanation, "bot");
+
+  //copiamos los datos al formulario y pintamos la ruta
+  const whenValue = data.request.when ? data.request.when.substring(0, 16) : "";
+  $("origin").value = data.request.origin;
+  $("destination").value = data.request.destination;
+  $("profile").value = data.request.profile;
+  $("when").value = whenValue;
+  showRouteResponse({ status: 200, data: data.result }, whenValue);
+}
